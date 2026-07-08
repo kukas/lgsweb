@@ -14,6 +14,7 @@
     <section class="video-pane">
       <div class="video-wrap">
         <video id="video" autoplay playsinline muted></video>
+        <canvas id="native-video" hidden></canvas>
         <div id="video-frame" class="video-frame"></div>
         <div id="row-marker" class="row-marker" title="Drag to choose the spectrum sample row"></div>
       </div>
@@ -39,6 +40,10 @@
         </div>
         <label>Camera
           <select id="device-select"></select>
+        </label>
+        <label class="overlay-toggle">
+          <input type="checkbox" id="use-yuy2-stream" />
+          <span>Use native YUY2 5 fps stream</span>
         </label>
         <label>Sample row
           <input type="range" id="row-slider" min="0" max="100" value="50" />
@@ -203,6 +208,11 @@
           <label class="overlay-toggle blackbody-sub">
             <input type="checkbox" id="blackbody-fit-measured" />
             <span title="Closed-form least-squares fit through the origin: s = Σ(p·y)/Σ(p²) over all visible measured points. Distributes residuals across the spectrum instead of pinning a single point — robust to a noisy or saturated peak.">Least-squares fit to measurement</span>
+          </label>
+          <label class="spec-row blackbody-scale-row">
+            <span class="spec-label">Scale</span>
+            <input type="range" id="blackbody-scale" min="0.1" max="3" step="0.01" value="1" />
+            <span class="spec-value" id="blackbody-scale-value">1.00×</span>
           </label>
         </div>
       </div>

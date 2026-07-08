@@ -167,6 +167,12 @@ main { position: relative; }
   object-fit: contain;
 }
 
+#native-video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
 .video-frame {
   position: absolute;
   border: 2px solid #fff;
@@ -622,6 +628,8 @@ select {
 }
 .bb-preset-btn:hover { color: var(--fg); border-color: var(--accent); }
 .bb-preset-btn.active { color: var(--accent); border-color: var(--accent); }
+.blackbody-scale-row { padding-left: 1.5rem; }
+.blackbody-scale-row .spec-label { font-size: 0.9em; }
 
 .reset-btn.full { width: 100%; margin-bottom: 0.6rem; }
 

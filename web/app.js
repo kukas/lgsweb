@@ -8,7 +8,9 @@
 //
 // Either mode produces the same live spectrum from a row of pixels.
 
-const SERVER_URL = 'http://localhost:47808';
+const SERVER_URL = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)
+  ? location.origin
+  : 'http://localhost:47808';
 
 // ── Server detection & API ────────────────────────────────────────────────
 
@@ -44,6 +46,10 @@ const api = {
   },
   async reset() {
     const r = await fetch(`${SERVER_URL}/api/reset`, { method: 'POST' });
+    return r.ok ? await r.json() : null;
+  },
+  async yuy2Status() {
+    const r = await fetch(`${SERVER_URL}/api/yuy2/status`);
     return r.ok ? await r.json() : null;
   },
 };
@@ -212,6 +218,10 @@ let blackbodyTemp   = (() => {
   const v = parseFloat(localStorage.getItem('blackbodyTemp'));
   return Number.isFinite(v) && v >= 1000 && v <= 10000 ? v : 2600;
 })();
+let blackbodyScale  = (() => {
+  const v = parseFloat(localStorage.getItem('blackbodyScale'));
+  return Number.isFinite(v) && v >= 0.1 && v <= 3 ? v : 1;
+})();
 let showRgb         = localStorage.getItem('showRgb')         === '1';
 let flipHorizontal = (() => {
   const v = localStorage.getItem('flipHorizontal');
@@ -248,6 +258,7 @@ function colorOfSaved(entry, idx) { return entry.color || colorForSaved(idx); }
 
 const els = {
   video:        $('#video'),
+  nativeVideo:  $('#native-video'),
   rowMarker:    $('#row-marker'),
   rowSlider:    $('#row-slider'),
   rowValue:     $('#row-value'),
@@ -258,6 +269,7 @@ const els = {
   videoWrap:    document.querySelector('.video-wrap'),
   main:         document.querySelector('main'),
   deviceSelect: $('#device-select'),
+  useYuy2Stream: $('#use-yuy2-stream'),
   captureStart: $('#capture-start'),
   captureStop:  $('#capture-stop'),
   statusServer: $('#status-server'),
@@ -285,6 +297,8 @@ const els = {
   showBlackbody:    $('#show-blackbody'),
   blackbodyTemp:    $('#blackbody-temp'),
   blackbodyFitMeasured: $('#blackbody-fit-measured'),
+  blackbodyScale:       $('#blackbody-scale'),
+  blackbodyScaleValue:  $('#blackbody-scale-value'),
   linearizeSensor:  $('#linearize-sensor'),
   frameAvg:         $('#frame-avg'),
   frameAvgValue:    $('#frame-avg-value'),
@@ -826,6 +840,7 @@ function drawBlackbodyOverlay(u) {
     if (!Number.isFinite(yMax) || yMax <= 0) return;
     scale = (yMax * 0.95) / planckMax;
   }
+  scale *= blackbodyScale;
 
   const cs = getComputedStyle(document.documentElement);
   const bbStroke = cs.getPropertyValue('--overlay-blackbody-stroke').trim() || 'rgba(255,200,60,0.85)';
@@ -966,8 +981,21 @@ function drawFraunhoferOverlay(u) {
 
 const offscreen = document.createElement('canvas');
 const offCtx = offscreen.getContext('2d', { willReadFrequently: true });
+const nativeCtx = els.nativeVideo.getContext('2d', { willReadFrequently: false });
 let plotData = null;
 let videoReady = false;
+let captureSource = 'browser';
+let yuy2Socket = null;
+let yuy2Frame = null;
+let yuy2PreviewImage = null;
+let lastSampledYuy2Seq = 0;
+let yuy2Available = false;
+let useYuy2Stream = localStorage.getItem('useYuy2Stream') === '1';
+
+const FOURCC = {
+  yuvs: ('y'.charCodeAt(0) << 24) | ('u'.charCodeAt(0) << 16) | ('v'.charCodeAt(0) << 8) | 's'.charCodeAt(0),
+  '2vuy': ('2'.charCodeAt(0) << 24) | ('v'.charCodeAt(0) << 16) | ('u'.charCodeAt(0) << 8) | 'y'.charCodeAt(0),
+};
 
 // Rolling window of recent per-frame intensity arrays. Length is bounded by
 // the Frame averaging slider (1–30). When length === 1 the displayed spectrum
@@ -982,6 +1010,151 @@ const frameRaws = [];
 // 245 catches near-clipping a bit earlier so the user gets warning before
 // the peaks are flat-topped.
 const OVEREXPOSURE_THRESHOLD = 245;
+
+function sourceWidth() {
+  return captureSource === 'yuy2' ? (yuy2Frame?.width || els.nativeVideo.width || 0) : els.video.videoWidth;
+}
+
+function sourceHeight() {
+  return captureSource === 'yuy2' ? (yuy2Frame?.height || els.nativeVideo.height || 0) : els.video.videoHeight;
+}
+
+function frameIsReadable() {
+  if (!videoReady) return false;
+  if (captureSource === 'yuy2') return !!yuy2Frame?.data;
+  return els.video.readyState >= 2;
+}
+
+function stopYuy2Stream() {
+  if (yuy2Socket) {
+    yuy2Socket.onclose = null;
+    yuy2Socket.onerror = null;
+    yuy2Socket.onmessage = null;
+    try { yuy2Socket.close(); } catch {}
+    yuy2Socket = null;
+  }
+  yuy2Frame = null;
+  yuy2PreviewImage = null;
+  lastSampledYuy2Seq = 0;
+}
+
+function setCaptureVisualSource(source) {
+  captureSource = source;
+  els.video.hidden = source === 'yuy2';
+  els.nativeVideo.hidden = source !== 'yuy2';
+  applyFlipState();
+}
+
+function resizeForFrame(width, height) {
+  if (!width || !height) return;
+  offscreen.width = width;
+  offscreen.height = height;
+  if (captureSource === 'yuy2') {
+    els.nativeVideo.width = width;
+    els.nativeVideo.height = height;
+  }
+  updateOverlays();
+  if (els.colCropMinValue) updateColCropLabels();
+  if (!plot || plot._w !== width) {
+    if (plot) { plot.destroy(); plot = null; }
+    frameRaws.length = 0;
+    plotData = makePlot(width);
+    plot._w = width;
+    applyXAxisRange();
+    applyHideCurrentSpectrumState();
+  }
+}
+
+function readYFrom422(data, offset, formatCode, secondPixel) {
+  if ((formatCode >>> 0) === (FOURCC['2vuy'] >>> 0)) return data[offset + (secondPixel ? 3 : 1)];
+  return data[offset + (secondPixel ? 2 : 0)];
+}
+
+function renderYuy2Preview() {
+  if (!yuy2Frame?.data) return;
+  const { width: w, height: h, bytesPerRow, formatCode, data } = yuy2Frame;
+  if (!yuy2PreviewImage || yuy2PreviewImage.width !== w || yuy2PreviewImage.height !== h) {
+    yuy2PreviewImage = nativeCtx.createImageData(w, h);
+  }
+  const out = yuy2PreviewImage.data;
+  let dst = 0;
+  for (let y = 0; y < h; y++) {
+    const row = y * bytesPerRow;
+    for (let x = 0; x < w; x += 2) {
+      const src = row + x * 2;
+      const y0 = readYFrom422(data, src, formatCode, false);
+      out[dst++] = y0; out[dst++] = y0; out[dst++] = y0; out[dst++] = 255;
+      if (x + 1 < w) {
+        const y1 = readYFrom422(data, src, formatCode, true);
+        out[dst++] = y1; out[dst++] = y1; out[dst++] = y1; out[dst++] = 255;
+      }
+    }
+  }
+  nativeCtx.putImageData(yuy2PreviewImage, 0, 0);
+}
+
+function handleYuy2Frame(buf) {
+  const view = new DataView(buf);
+  if (view.getUint8(0) !== 0x59 || view.getUint8(1) !== 0x55 || view.getUint8(2) !== 0x59 || view.getUint8(3) !== 0x32) return;
+  const width = view.getUint32(4, true);
+  const height = view.getUint32(8, true);
+  const bytesPerRow = view.getUint32(12, true);
+  const dataLength = view.getUint32(16, true);
+  const formatCode = view.getUint32(20, true);
+  const seq = view.getUint32(24, true);
+  const fps = view.getUint32(28, true);
+  const data = new Uint8Array(buf, 32, dataLength);
+  yuy2Frame = { width, height, bytesPerRow, dataLength, formatCode, seq, fps, data };
+  resizeForFrame(width, height);
+  videoReady = true;
+  els.statusCamera.className = 'badge badge-ok';
+  els.statusCamera.textContent = `YUY2 ${width}×${height} ${fps || 5}fps`;
+  renderYuy2Preview();
+}
+
+async function startYuy2Stream() {
+  stopYuy2Stream();
+  if (els.video.srcObject) {
+    els.video.srcObject.getTracks().forEach(t => t.stop());
+    els.video.srcObject = null;
+  }
+  setCaptureVisualSource('yuy2');
+  videoReady = false;
+  els.statusCamera.className = 'badge badge-pending';
+  els.statusCamera.textContent = 'YUY2 connecting…';
+  if (els.captureStart) els.captureStart.disabled = true;
+  if (els.captureStop)  els.captureStop.disabled  = false;
+
+  const wsUrl = SERVER_URL.replace(/^http/, 'ws') + '/api/yuy2/ws';
+  yuy2Socket = new WebSocket(wsUrl);
+  yuy2Socket.binaryType = 'arraybuffer';
+  yuy2Socket.onmessage = (event) => {
+    if (typeof event.data === 'string') {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === 'error') {
+          els.statusCamera.className = 'badge badge-err';
+          els.statusCamera.textContent = `YUY2: ${msg.error}`;
+        }
+      } catch {}
+      return;
+    }
+    handleYuy2Frame(event.data);
+  };
+  yuy2Socket.onerror = () => {
+    videoReady = false;
+    els.statusCamera.className = 'badge badge-err';
+    els.statusCamera.textContent = 'YUY2 stream failed';
+  };
+  yuy2Socket.onclose = () => {
+    if (captureSource !== 'yuy2') return;
+    videoReady = false;
+    els.statusCamera.className = 'badge badge-warn';
+    els.statusCamera.textContent = 'YUY2 stopped';
+    if (els.captureStart) els.captureStart.disabled = false;
+    if (els.captureStop)  els.captureStop.disabled  = true;
+  };
+}
 
 async function listCameras() {
   // First ensure we have permission so device labels are populated
@@ -1004,10 +1177,12 @@ async function listCameras() {
 }
 
 function stopCamera() {
+  stopYuy2Stream();
   if (els.video.srcObject) {
     els.video.srcObject.getTracks().forEach(t => t.stop());
     els.video.srcObject = null;
   }
+  setCaptureVisualSource('browser');
   videoReady = false;
   els.statusCamera.className = 'badge badge-warn';
   els.statusCamera.textContent = 'stopped';
@@ -1016,6 +1191,12 @@ function stopCamera() {
 }
 
 async function startCamera(deviceId) {
+  if (useYuy2Stream && yuy2Available) {
+    await startYuy2Stream();
+    return;
+  }
+  stopYuy2Stream();
+  setCaptureVisualSource('browser');
   if (els.video.srcObject) {
     els.video.srcObject.getTracks().forEach(t => t.stop());
   }
@@ -1033,17 +1214,7 @@ async function startCamera(deviceId) {
     const stream = await navigator.mediaDevices.getUserMedia(constraints);
     els.video.srcObject = stream;
     await new Promise(res => els.video.addEventListener('loadedmetadata', res, { once: true }));
-    offscreen.width = els.video.videoWidth;
-    offscreen.height = els.video.videoHeight;
-    updateOverlays();
-    if (els.colCropMinValue) updateColCropLabels();
-    if (!plot || plot._w !== offscreen.width) {
-      if (plot) { plot.destroy(); plot = null; }
-      plotData = makePlot(offscreen.width);
-      plot._w = offscreen.width;
-      applyXAxisRange();
-      applyHideCurrentSpectrumState();
-    }
+    resizeForFrame(els.video.videoWidth, els.video.videoHeight);
     videoReady = true;
     els.statusCamera.className = 'badge badge-ok';
     els.statusCamera.textContent = `${offscreen.width}×${offscreen.height}`;
@@ -1091,7 +1262,11 @@ function applyXAxisRange() {
 }
 
 function sampleSpectrum() {
-  if (!videoReady || els.video.readyState < 2) return;
+  if (!frameIsReadable()) return;
+  if (captureSource === 'yuy2') {
+    sampleYuy2Spectrum();
+    return;
+  }
   const w = offscreen.width, h = offscreen.height;
   const bandH = parseInt(els.bandSlider.value, 10);
   const center = Math.round((parseInt(els.rowSlider.value, 10) / 100) * h);
@@ -1245,14 +1420,156 @@ function sampleSpectrum() {
   plot.setData([plotData.xs, dRaw, dAvg]);
 }
 
+function sampleYuy2Spectrum() {
+  if (!plotData || !yuy2Frame?.data) return;
+  if (yuy2Frame.seq === lastSampledYuy2Seq) return;
+  lastSampledYuy2Seq = yuy2Frame.seq;
+  const { width: w, height: h, bytesPerRow, formatCode, data } = yuy2Frame;
+  const bandH = parseInt(els.bandSlider.value, 10);
+  const center = Math.round((parseInt(els.rowSlider.value, 10) / 100) * h);
+  const y0 = Math.max(0, center - Math.floor(bandH / 2));
+  const y1 = Math.min(h, y0 + bandH);
+  const rows = y1 - y0;
+  const { lo: cropLo, hi: cropHi } = getPlotCropRange();
+
+  const yAt = (x, row) => {
+    const pairX = x & ~1;
+    const offset = row * bytesPerRow + pairX * 2;
+    return readYFrom422(data, offset, formatCode, (x & 1) === 1);
+  };
+
+  if (plotData.mode === 'rgb') {
+    const rCur = new Float64Array(w);
+    const gCur = new Float64Array(w);
+    const bCur = new Float64Array(w);
+    for (let x = 0; x < w; x++) {
+      const srcX = flipHorizontal ? (w - 1 - x) : x;
+      let sum = 0;
+      for (let row = y0; row < y1; row++) sum += yAt(srcX, row);
+      const y = sum / rows;
+      rCur[x] = y; gCur[x] = y; bCur[x] = y;
+    }
+
+    frameRaws.push({ r: rCur, g: gCur, b: bCur });
+    while (frameRaws.length > frameAvg) frameRaws.shift();
+
+    const n = frameRaws.length;
+    if (n === 1) {
+      plotData.rYs.set(rCur);
+      plotData.gYs.set(gCur);
+      plotData.bYs.set(bCur);
+    } else {
+      for (let x = 0; x < w; x++) {
+        let r = 0, g = 0, b = 0;
+        for (let f = 0; f < n; f++) {
+          r += frameRaws[f].r[x];
+          g += frameRaws[f].g[x];
+          b += frameRaws[f].b[x];
+        }
+        plotData.rYs[x] = r / n;
+        plotData.gYs[x] = g / n;
+        plotData.bYs[x] = b / n;
+      }
+    }
+    if (linearizeSensor) {
+      applySensorLinearization(plotData.rYs, w);
+      applySensorLinearization(plotData.gYs, w);
+      applySensorLinearization(plotData.bYs, w);
+    }
+    if (amplitudeCorrectionActive()) {
+      applyAmplitudeCorrection(plotData.rYs, w);
+      applyAmplitudeCorrection(plotData.gYs, w);
+      applyAmplitudeCorrection(plotData.bYs, w);
+    }
+    for (let x = 0; x < cropLo; x++) { plotData.rYs[x] = NaN; plotData.gYs[x] = NaN; plotData.bYs[x] = NaN; }
+    for (let x = cropHi; x < w; x++) { plotData.rYs[x] = NaN; plotData.gYs[x] = NaN; plotData.bYs[x] = NaN; }
+    let dR = plotData.rYs, dG = plotData.gYs, dB = plotData.bYs;
+    if (peakNormalize) {
+      let maxVal = 0;
+      for (let x = cropLo; x < cropHi; x++) {
+        const r = plotData.rYs[x], g = plotData.gYs[x], b = plotData.bYs[x];
+        if (Number.isFinite(r) && r > maxVal) maxVal = r;
+        if (Number.isFinite(g) && g > maxVal) maxVal = g;
+        if (Number.isFinite(b) && b > maxVal) maxVal = b;
+      }
+      if (maxVal > 1e-9) {
+        const k = PEAK_NORM_TARGET / maxVal;
+        if (!plotData._sR) { plotData._sR = new Float64Array(w); plotData._sG = new Float64Array(w); plotData._sB = new Float64Array(w); }
+        for (let x = 0; x < w; x++) {
+          plotData._sR[x] = plotData.rYs[x] * k;
+          plotData._sG[x] = plotData.gYs[x] * k;
+          plotData._sB[x] = plotData.bYs[x] * k;
+        }
+        dR = plotData._sR; dG = plotData._sG; dB = plotData._sB;
+      }
+    }
+    plot.setData([plotData.xs, dR, dG, dB]);
+    return;
+  }
+
+  const current = new Float64Array(w);
+  for (let x = 0; x < w; x++) {
+    const srcX = flipHorizontal ? (w - 1 - x) : x;
+    let sum = 0;
+    for (let row = y0; row < y1; row++) sum += yAt(srcX, row);
+    current[x] = sum / rows;
+  }
+
+  frameRaws.push(current);
+  while (frameRaws.length > frameAvg) frameRaws.shift();
+
+  plotData.rawYs.set(current);
+  const avg = plotData.avgYs;
+  const n = frameRaws.length;
+  if (n === 1) {
+    avg.set(current);
+  } else {
+    for (let x = 0; x < w; x++) {
+      let s = 0;
+      for (let f = 0; f < n; f++) s += frameRaws[f][x];
+      avg[x] = s / n;
+    }
+  }
+
+  if (linearizeSensor) {
+    applySensorLinearization(plotData.rawYs, w);
+    applySensorLinearization(plotData.avgYs, w);
+  }
+  if (amplitudeCorrectionActive()) {
+    applyAmplitudeCorrection(plotData.rawYs, w);
+    applyAmplitudeCorrection(plotData.avgYs, w);
+  }
+  for (let x = 0; x < cropLo; x++) { plotData.rawYs[x] = NaN; plotData.avgYs[x] = NaN; }
+  for (let x = cropHi; x < w; x++) { plotData.rawYs[x] = NaN; plotData.avgYs[x] = NaN; }
+  let dRaw = plotData.rawYs, dAvg = plotData.avgYs;
+  if (peakNormalize) {
+    let maxVal = 0;
+    for (let x = cropLo; x < cropHi; x++) {
+      const v = plotData.avgYs[x];
+      if (Number.isFinite(v) && v > maxVal) maxVal = v;
+    }
+    if (maxVal > 1e-9) {
+      const k = PEAK_NORM_TARGET / maxVal;
+      if (!plotData._sRaw) { plotData._sRaw = new Float64Array(w); plotData._sAvg = new Float64Array(w); }
+      for (let x = 0; x < w; x++) {
+        plotData._sRaw[x] = plotData.rawYs[x] * k;
+        plotData._sAvg[x] = plotData.avgYs[x] * k;
+      }
+      dRaw = plotData._sRaw; dAvg = plotData._sAvg;
+    }
+  }
+  plot.setData([plotData.xs, dRaw, dAvg]);
+}
+
 // Compute the rendered camera-content rectangle inside the .video-wrap.
 // Returns null if the video stream isn't running yet. Used by both the white
 // frame overlay and the sample-row marker so they share one coordinate system.
 function getContentRect() {
-  const v = els.video;
-  if (!v.videoWidth || !v.videoHeight) return null;
+  const sw = sourceWidth();
+  const sh = sourceHeight();
+  if (!sw || !sh) return null;
   const wrap = els.videoWrap.getBoundingClientRect();
-  const aspect = v.videoWidth / v.videoHeight;
+  const aspect = sw / sh;
   let contentW, contentH;
   if (wrap.width / wrap.height > aspect) {
     contentH = wrap.height;
@@ -1266,7 +1583,7 @@ function getContentRect() {
     top:    (wrap.height - contentH) / 2,
     width:  contentW,
     height: contentH,
-    scale:  contentH / v.videoHeight, // display pixels per camera pixel
+    scale:  contentH / sh, // display pixels per camera pixel
   };
 }
 
@@ -1291,6 +1608,7 @@ function updateOverlays() {
 // wrap, not the video — so they stay put.
 function applyFlipState() {
   els.video.style.transform = flipHorizontal ? 'scaleX(-1)' : '';
+  els.nativeVideo.style.transform = flipHorizontal ? 'scaleX(-1)' : '';
 }
 
 function updateColCropLabels() {
@@ -1399,7 +1717,11 @@ function setupDraggableVideo() {
 }
 
 function autoDetectRow() {
-  if (!videoReady || els.video.readyState < 2) return;
+  if (!frameIsReadable()) return;
+  if (captureSource === 'yuy2') {
+    autoDetectRowYuy2();
+    return;
+  }
   const w = offscreen.width, h = offscreen.height;
   offCtx.drawImage(els.video, 0, 0, w, h);
   const img = offCtx.getImageData(0, 0, w, h).data;
@@ -1441,6 +1763,44 @@ function autoDetectRow() {
   updateRowMarker();
 
   // Brief visual confirmation
+  els.autoRow.classList.add('flash');
+  setTimeout(() => els.autoRow.classList.remove('flash'), 400);
+}
+
+function autoDetectRowYuy2() {
+  if (!yuy2Frame?.data) return;
+  const { width: w, height: h, bytesPerRow, formatCode, data } = yuy2Frame;
+  const { lo: camLo, hi: camHi } = getCamCropRange();
+  const cropW = Math.max(1, camHi - camLo);
+  const yAt = (x, y) => {
+    const pairX = x & ~1;
+    const offset = y * bytesPerRow + pairX * 2;
+    return readYFrom422(data, offset, formatCode, (x & 1) === 1);
+  };
+
+  const rowMean = new Float64Array(h);
+  let peakVal = 0, peakY = 0;
+  for (let y = 0; y < h; y++) {
+    let sum = 0;
+    for (let x = camLo; x < camHi; x++) sum += yAt(x, y);
+    const mean = sum / cropW;
+    rowMean[y] = mean;
+    if (mean > peakVal) { peakVal = mean; peakY = y; }
+  }
+
+  const threshold = 0.5 * peakVal;
+  let bandStart = peakY, bandEnd = peakY;
+  while (bandStart > 0     && rowMean[bandStart - 1] >= threshold) bandStart--;
+  while (bandEnd   < h - 1 && rowMean[bandEnd   + 1] >= threshold) bandEnd++;
+
+  const center = (bandStart + bandEnd) / 2;
+  const bandHeight = bandEnd - bandStart + 1;
+  const maxBand = parseInt(els.bandSlider.max, 10);
+
+  els.rowSlider.value  = Math.round((center / h) * 100);
+  els.bandSlider.value = Math.min(Math.max(bandHeight, 1), maxBand);
+  updateRowMarker();
+
   els.autoRow.classList.add('flash');
   setTimeout(() => els.autoRow.classList.remove('flash'), 400);
 }
@@ -2640,6 +3000,15 @@ async function init() {
   els.deviceSelect.addEventListener('change', () => startCamera(els.deviceSelect.value));
   els.captureStart.addEventListener('click', () => startCamera(els.deviceSelect.value));
   els.captureStop.addEventListener('click', stopCamera);
+  els.useYuy2Stream.checked = useYuy2Stream;
+  els.useYuy2Stream.disabled = true;
+  els.useYuy2Stream.title = 'Requires the local macOS server helper.';
+  els.useYuy2Stream.addEventListener('change', async () => {
+    useYuy2Stream = els.useYuy2Stream.checked;
+    localStorage.setItem('useYuy2Stream', useYuy2Stream ? '1' : '0');
+    frameRaws.length = 0;
+    if (videoReady || captureSource === 'yuy2') await startCamera(els.deviceSelect.value);
+  });
   // Spacebar toggles capture, except while typing in an input/textarea so it
   // doesn't hijack the save-name field or any future text entry.
   document.addEventListener('keydown', (e) => {
@@ -2771,6 +3140,16 @@ async function init() {
     localStorage.setItem('blackbodyFitMeasured', blackbodyFitMeasured ? '1' : '0');
     if (showBlackbody && plot) plot.redraw(false);
   });
+  els.blackbodyScale.value = String(blackbodyScale);
+  els.blackbodyScaleValue.textContent = `${blackbodyScale.toFixed(2)}×`;
+  els.blackbodyScale.addEventListener('input', () => {
+    const v = parseFloat(els.blackbodyScale.value);
+    if (!Number.isFinite(v)) return;
+    blackbodyScale = v;
+    els.blackbodyScaleValue.textContent = `${v.toFixed(2)}×`;
+    localStorage.setItem('blackbodyScale', String(v));
+    if (showBlackbody && plot) plot.redraw(false);
+  });
   els.saveSpectrum.addEventListener('click', saveCurrentSpectrum);
   els.saveName.addEventListener('keydown', e => {
     if (e.key === 'Enter') { e.preventDefault(); saveCurrentSpectrum(); }
@@ -2887,6 +3266,16 @@ async function init() {
     }
   } else {
     setStandaloneMode(`No local server detected. Run \`node server.mjs\` in the project folder for fine-grained UVC controls. Showing camera output in auto-exposure mode.`);
+  }
+
+  const yuy2Status = health && health.ok ? await api.yuy2Status().catch(() => null) : null;
+  yuy2Available = !!(yuy2Status && yuy2Status.available);
+  els.useYuy2Stream.disabled = !yuy2Available;
+  els.useYuy2Stream.title = yuy2Available
+    ? 'Stream raw YUY2/YUYV-style 4:2:2 frames through the local macOS helper.'
+    : 'Native YUY2 capture requires the local macOS server helper.';
+  if (!yuy2Available && useYuy2Stream) {
+    els.useYuy2Stream.checked = false;
   }
 
   // Continuously poll /api/health so the banner reflects the *current* camera
